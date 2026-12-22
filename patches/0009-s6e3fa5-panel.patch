@@ -1,0 +1,257 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Shubham Patil <theshubhamp@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 23:07:30 +0530
+Subject: [PATCH 09/20] drm/panel: Add Samsung S6E3FA5 command mode support
+
+Drive the four-lane 1080x1920 AMOLED panel at 60 Hz. Keep the reset line
+untouched during probe and sequence the supplies in prepare. Use DCS
+brightness control and enable tearing effect signalling.
+---
+ drivers/gpu/drm/panel/Kconfig                 |  12 ++
+ drivers/gpu/drm/panel/Makefile                |   1 +
+ drivers/gpu/drm/panel/panel-samsung-s6e3fa5.c | 201 ++++++++++++++++++
+ 3 files changed, 214 insertions(+)
+ create mode 100644 drivers/gpu/drm/panel/panel-samsung-s6e3fa5.c
+
+diff --git a/drivers/gpu/drm/panel/Kconfig b/drivers/gpu/drm/panel/Kconfig
+index 67fc671..e34afa3 100644
+--- a/drivers/gpu/drm/panel/Kconfig
++++ b/drivers/gpu/drm/panel/Kconfig
+@@ -964,6 +964,18 @@ config DRM_PANEL_SAMSUNG_LTL106HL02
+ 	  To compile this driver as a module, choose M here: the module
+ 	  will be called panel-samsung-ltl106hl02.
+ 
++config DRM_PANEL_SAMSUNG_S6E3FA5
++	tristate "Samsung S6E3FA5 AMOLED panel"
++	depends on OF && DRM_MIPI_DSI && BACKLIGHT_CLASS_DEVICE
++	select DRM_KMS_HELPER
++	help
++	  Support the 1080x1920 command-mode panel on the Google Pixel 2.
++	  This four-lane MIPI DSI panel uses DCS brightness control
++	  and a tearing effect signal for command-mode updates.
++
++	  To build this driver as a module, choose M here. The module
++	  will be called panel-samsung-s6e3fa5.
++
+ config DRM_PANEL_SAMSUNG_S6E3FA7
+ 	tristate "Samsung S6E3FA7 panel driver"
+ 	depends on OF
+diff --git a/drivers/gpu/drm/panel/Makefile b/drivers/gpu/drm/panel/Makefile
+index 3b523cf..1df5779 100644
+--- a/drivers/gpu/drm/panel/Makefile
++++ b/drivers/gpu/drm/panel/Makefile
+@@ -95,6 +95,7 @@ obj-$(CONFIG_DRM_PANEL_SAMSUNG_LTL106HL02) += panel-samsung-ltl106hl02.o
+ obj-$(CONFIG_DRM_PANEL_SAMSUNG_S6D16D0) += panel-samsung-s6d16d0.o
+ obj-$(CONFIG_DRM_PANEL_SAMSUNG_S6D27A1) += panel-samsung-s6d27a1.o
+ obj-$(CONFIG_DRM_PANEL_SAMSUNG_S6D7AA0) += panel-samsung-s6d7aa0.o
++obj-$(CONFIG_DRM_PANEL_SAMSUNG_S6E3FA5) += panel-samsung-s6e3fa5.o
+ obj-$(CONFIG_DRM_PANEL_SAMSUNG_S6E3FA7) += panel-samsung-s6e3fa7.o
+ obj-$(CONFIG_DRM_PANEL_SAMSUNG_S6E3FC2X01) += panel-samsung-s6e3fc2x01.o
+ obj-$(CONFIG_DRM_PANEL_SAMSUNG_S6E3HA2) += panel-samsung-s6e3ha2.o
+diff --git a/drivers/gpu/drm/panel/panel-samsung-s6e3fa5.c b/drivers/gpu/drm/panel/panel-samsung-s6e3fa5.c
+new file mode 100644
+index 0000000..e004cdc
+--- /dev/null
++++ b/drivers/gpu/drm/panel/panel-samsung-s6e3fa5.c
+@@ -0,0 +1,201 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Samsung S6E3FA5 command-mode AMOLED used by Google Walleye.
++ * Power sequencing and panel commands follow the Android Wahoo panel DTS.
++ */
++#include <linux/backlight.h>
++#include <linux/delay.h>
++#include <linux/gpio/consumer.h>
++#include <linux/module.h>
++#include <linux/regulator/consumer.h>
++#include <video/mipi_display.h>
++#include <drm/drm_mipi_dsi.h>
++#include <drm/drm_modes.h>
++#include <drm/drm_probe_helper.h>
++#include <drm/drm_panel.h>
++
++struct s6e3fa5 {
++	struct drm_panel panel;
++	struct mipi_dsi_device *dsi;
++	struct gpio_desc *reset;
++	struct regulator *vddio;
++	struct regulator *vci;
++};
++
++static void s6e3fa5_power_off(struct s6e3fa5 *ctx)
++{
++	gpiod_set_value_cansleep(ctx->reset, 1);
++	regulator_disable(ctx->vci);
++	usleep_range(10000, 11000);
++	regulator_disable(ctx->vddio);
++	usleep_range(1000, 2000);
++}
++
++static int s6e3fa5_prepare(struct drm_panel *panel)
++{
++	struct s6e3fa5 *ctx = container_of(panel, struct s6e3fa5, panel);
++	struct mipi_dsi_multi_context cmd = { .dsi = ctx->dsi };
++	int ret;
++
++	/*
++	 * Firmware may still be scanning out at probe time. Defer reset
++	 * until the display controller has taken over the link.
++	 */
++	ret = gpiod_direction_output(ctx->reset, 1);
++	if (ret)
++		return ret;
++
++	ret = regulator_enable(ctx->vddio);
++	if (ret)
++		return ret;
++	usleep_range(10000, 11000);
++	ret = regulator_enable(ctx->vci);
++	if (ret) {
++		regulator_disable(ctx->vddio);
++		return ret;
++	}
++	usleep_range(10000, 11000);
++	gpiod_set_value_cansleep(ctx->reset, 0);
++	usleep_range(1000, 2000);
++	gpiod_set_value_cansleep(ctx->reset, 1);
++	usleep_range(1000, 2000);
++	gpiod_set_value_cansleep(ctx->reset, 0);
++	usleep_range(10000, 11000);
++
++	ctx->dsi->mode_flags |= MIPI_DSI_MODE_LPM;
++	mipi_dsi_dcs_exit_sleep_mode_multi(&cmd);
++	mipi_dsi_msleep(&cmd, 120);
++	mipi_dsi_dcs_set_tear_on_multi(&cmd, MIPI_DSI_DCS_TEAR_MODE_VBLANK);
++	mipi_dsi_dcs_write_seq_multi(&cmd, MIPI_DCS_WRITE_CONTROL_DISPLAY, 0x20);
++	mipi_dsi_generic_write_seq_multi(&cmd, 0xf0, 0x5a, 0x5a);
++	mipi_dsi_dcs_write_seq_multi(&cmd, 0xbb, 0x54, 0x00, 0x36, 0x20, 0xf3);
++	mipi_dsi_generic_write_seq_multi(&cmd, 0xf0, 0xa5, 0xa5);
++	mipi_dsi_dcs_set_display_on_multi(&cmd);
++	/* Runtime brightness and display-off transfers use high-speed mode. */
++	ctx->dsi->mode_flags &= ~MIPI_DSI_MODE_LPM;
++	if (cmd.accum_err)
++		s6e3fa5_power_off(ctx);
++	return cmd.accum_err;
++}
++
++static int s6e3fa5_unprepare(struct drm_panel *panel)
++{
++	struct s6e3fa5 *ctx = container_of(panel, struct s6e3fa5, panel);
++	struct mipi_dsi_multi_context cmd = { .dsi = ctx->dsi };
++
++	mipi_dsi_dcs_set_display_off_multi(&cmd);
++	mipi_dsi_msleep(&cmd, 10);
++	mipi_dsi_dcs_enter_sleep_mode_multi(&cmd);
++	msleep(150);
++	s6e3fa5_power_off(ctx);
++	return cmd.accum_err;
++}
++
++static const struct drm_display_mode walleye_mode = {
++	.clock = 1190 * 1946 * 60 / 1000,
++	.hdisplay = 1080,
++	.hsync_start = 1080 + 18,
++	.hsync_end = 1080 + 18 + 10,
++	.htotal = 1190,
++	.vdisplay = 1920,
++	.vsync_start = 1920 + 8,
++	.vsync_end = 1920 + 8 + 2,
++	.vtotal = 1946,
++	.width_mm = 62,
++	.height_mm = 110,
++	.type = DRM_MODE_TYPE_DRIVER | DRM_MODE_TYPE_PREFERRED,
++};
++
++static int s6e3fa5_get_modes(struct drm_panel *panel, struct drm_connector *connector)
++{
++	return drm_connector_helper_get_modes_fixed(connector, &walleye_mode);
++}
++
++static const struct drm_panel_funcs s6e3fa5_funcs = {
++	.prepare = s6e3fa5_prepare,
++	.unprepare = s6e3fa5_unprepare,
++	.get_modes = s6e3fa5_get_modes,
++};
++
++static int s6e3fa5_brightness(struct backlight_device *bl)
++{
++	struct mipi_dsi_device *dsi = bl_get_data(bl);
++	u8 level = backlight_get_brightness(bl);
++	ssize_t ret;
++
++	ret = mipi_dsi_dcs_write(dsi, MIPI_DCS_SET_DISPLAY_BRIGHTNESS, &level, 1);
++	return ret < 0 ? ret : 0;
++}
++
++static const struct backlight_ops s6e3fa5_bl_ops = {
++	.update_status = s6e3fa5_brightness,
++};
++
++static int s6e3fa5_probe(struct mipi_dsi_device *dsi)
++{
++	const struct backlight_properties props = {
++		.type = BACKLIGHT_RAW,
++		.max_brightness = 255,
++		.brightness = 80,
++	};
++	struct device *dev = &dsi->dev;
++	struct s6e3fa5 *ctx;
++	int ret;
++
++	ctx = devm_drm_panel_alloc(dev, struct s6e3fa5, panel, &s6e3fa5_funcs,
++				   DRM_MODE_CONNECTOR_DSI);
++	if (IS_ERR(ctx))
++		return PTR_ERR(ctx);
++	ctx->reset = devm_gpiod_get(dev, "reset", GPIOD_ASIS);
++	if (IS_ERR(ctx->reset))
++		return dev_err_probe(dev, PTR_ERR(ctx->reset), "reset GPIO\n");
++	ctx->vddio = devm_regulator_get(dev, "vddio");
++	if (IS_ERR(ctx->vddio))
++		return dev_err_probe(dev, PTR_ERR(ctx->vddio), "VDDIO\n");
++	ctx->vci = devm_regulator_get(dev, "vci");
++	if (IS_ERR(ctx->vci))
++		return dev_err_probe(dev, PTR_ERR(ctx->vci), "VCI\n");
++
++	ctx->dsi = dsi;
++	dsi->lanes = 4;
++	dsi->format = MIPI_DSI_FMT_RGB888;
++	dsi->mode_flags = MIPI_DSI_MODE_LPM | MIPI_DSI_CLOCK_NON_CONTINUOUS;
++	ctx->panel.prepare_prev_first = true;
++	ctx->panel.backlight = devm_backlight_device_register(dev, dev_name(dev),
++					dev, dsi, &s6e3fa5_bl_ops, &props);
++	if (IS_ERR(ctx->panel.backlight))
++		return PTR_ERR(ctx->panel.backlight);
++	mipi_dsi_set_drvdata(dsi, ctx);
++	drm_panel_add(&ctx->panel);
++	ret = mipi_dsi_attach(dsi);
++	if (ret)
++		drm_panel_remove(&ctx->panel);
++	return ret;
++}
++
++static void s6e3fa5_remove(struct mipi_dsi_device *dsi)
++{
++	struct s6e3fa5 *ctx = mipi_dsi_get_drvdata(dsi);
++
++	mipi_dsi_detach(dsi);
++	drm_panel_remove(&ctx->panel);
++}
++
++static const struct of_device_id s6e3fa5_match[] = {
++	{ .compatible = "samsung,s6e3fa5" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, s6e3fa5_match);
++
++static struct mipi_dsi_driver s6e3fa5_driver = {
++	.probe = s6e3fa5_probe,
++	.remove = s6e3fa5_remove,
++	.driver = {
++		.name = "panel-samsung-s6e3fa5",
++		.of_match_table = s6e3fa5_match,
++	},
++};
++module_mipi_dsi_driver(s6e3fa5_driver);
++
++MODULE_DESCRIPTION("Samsung S6E3FA5 AMOLED panel");
++MODULE_LICENSE("GPL");

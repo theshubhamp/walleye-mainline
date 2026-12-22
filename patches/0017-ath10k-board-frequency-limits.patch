@@ -1,0 +1,33 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Shubham Patil <theshubhamp@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 10:24:44 +0530
+Subject: [PATCH 17/20] wifi: ath10k: Restore board limits on regulatory updates
+
+On a strict regulatory request cfg80211 can replace both the current
+and original channel flags. This loses the restrictions applied by
+wiphy_read_of_freq_limits() before registration. On a Pixel 2, channels
+169 and 173 reappear and a passive scan can stall in firmware.
+
+Reapply the device tree limits in the regulatory notifier before
+updating the firmware channel list. This can only disable channels
+and leaves devices without board limits unchanged.
+---
+ drivers/net/wireless/ath/ath10k/mac.c | 5 +++++
+ 1 file changed, 5 insertions(+)
+
+diff --git a/drivers/net/wireless/ath/ath10k/mac.c b/drivers/net/wireless/ath/ath10k/mac.c
+index 8e604697d6..d366bcdd13 100644
+--- a/drivers/net/wireless/ath/ath10k/mac.c
++++ b/drivers/net/wireless/ath/ath10k/mac.c
+@@ -3576,6 +3576,11 @@ static void ath10k_reg_notifier(struct wiphy *wiphy,
+ 			ath10k_warn(ar, "DFS region 0x%X not supported, will trigger radar for every pulse\n",
+ 				    request->dfs_region);
+ 	}
++
++	/* A strict regulatory hint replaces the flags saved at registration.
++	 * Restore board limits before sending the channel list to firmware.
++	 */
++	wiphy_read_of_freq_limits(wiphy);
+ 
+ 	mutex_lock(&ar->conf_mutex);
+ 	if (ar->state == ATH10K_STATE_ON)

@@ -1,0 +1,22 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Shubham Patil <theshubhamp@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 23:07:30 +0530
+Subject: [PATCH 12/20] dt-bindings: arm: qcom: Add Google Pixel 2
+
+Add Walleye to the list of MSM8998 boards.
+---
+ Documentation/devicetree/bindings/arm/qcom.yaml | 1 +
+ 1 file changed, 1 insertion(+)
+
+diff --git a/Documentation/devicetree/bindings/arm/qcom.yaml b/Documentation/devicetree/bindings/arm/qcom.yaml
+index ff8a35d..ceb73da 100644
+--- a/Documentation/devicetree/bindings/arm/qcom.yaml
++++ b/Documentation/devicetree/bindings/arm/qcom.yaml
+@@ -391,6 +391,7 @@ properties:
+           - enum:
+               - asus,novago-tp370ql
+               - fxtec,pro1
++              - google,walleye
+               - hp,envy-x2
+               - lenovo,miix-630
+               - oneplus,cheeseburger

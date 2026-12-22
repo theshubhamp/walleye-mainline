@@ -1,0 +1,192 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Shubham Patil <theshubhamp@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 23:07:30 +0530
+Subject: [PATCH 15/20] arm64: dts: qcom: walleye: Describe the handset microphone
+ path
+
+Connect the audio DSP, QDSP6 services and SLIMbus controller to the
+WCD934x codec. Describe the handset microphone routing and the capture
+link.
+---
+ .../qcom/msm8998-google-walleye-audio.dtsi    | 159 ++++++++++++++++++
+ .../boot/dts/qcom/msm8998-google-walleye.dts  |   1 +
+ 2 files changed, 160 insertions(+)
+ create mode 100644 arch/arm64/boot/dts/qcom/msm8998-google-walleye-audio.dtsi
+
+diff --git a/arch/arm64/boot/dts/qcom/msm8998-google-walleye-audio.dtsi b/arch/arm64/boot/dts/qcom/msm8998-google-walleye-audio.dtsi
+new file mode 100644
+index 0000000..168b146
+--- /dev/null
++++ b/arch/arm64/boot/dts/qcom/msm8998-google-walleye-audio.dtsi
+@@ -0,0 +1,159 @@
++// SPDX-License-Identifier: GPL-2.0-only
++#include <dt-bindings/soc/qcom,apr.h>
++#include <dt-bindings/sound/qcom,q6asm.h>
++#include <dt-bindings/sound/qcom,q6dsp-lpass-ports.h>
++
++&lpass_q6_smmu {
++	status = "okay";
++};
++
++&remoteproc_adsp {
++	firmware-name = "adsp/adsp.mdt";
++	status = "okay";
++
++	glink-edge {
++		qrtr {
++			qcom,glink-channels = "IPCRTR";
++			qcom,intents = <1024 32>, <8192 4>;
++		};
++
++		apr {
++			compatible = "qcom,apr-v2";
++			qcom,glink-channels = "apr_audio_svc";
++			qcom,domain = <APR_DOMAIN_ADSP>;
++			qcom,intents = <512 20>;
++			#address-cells = <1>;
++			#size-cells = <0>;
++
++			service@3 {
++				compatible = "qcom,q6core";
++				reg = <APR_SVC_ADSP_CORE>;
++			};
++
++			service@4 {
++				compatible = "qcom,q6afe";
++				reg = <APR_SVC_AFE>;
++
++				q6afe_dais: dais {
++					compatible = "qcom,q6afe-dais";
++					#address-cells = <1>;
++					#size-cells = <0>;
++					#sound-dai-cells = <1>;
++
++					dai@3 {
++						reg = <SLIMBUS_0_TX>;
++					};
++				};
++			};
++
++			service@7 {
++				compatible = "qcom,q6asm";
++				reg = <APR_SVC_ASM>;
++
++				q6asm_dais: dais {
++					compatible = "qcom,q6asm-dais";
++					#address-cells = <1>;
++					#size-cells = <0>;
++					#sound-dai-cells = <1>;
++
++					iommus = <&lpass_q6_smmu 1>;
++
++					dai@0 {
++						reg = <MSM_FRONTEND_DAI_MULTIMEDIA1>;
++					};
++				};
++			};
++
++			service@8 {
++				compatible = "qcom,q6adm";
++				reg = <APR_SVC_ADM>;
++
++				q6routing: routing {
++					compatible = "qcom,q6adm-routing";
++					#sound-dai-cells = <0>;
++				};
++			};
++		};
++	};
++};
++
++&slimbam {
++	status = "okay";
++};
++
++&slim_ngd {
++	status = "okay";
++};
++
++&slim_bus {
++	tavil_ifd: ifd@0,0 {
++		compatible = "slim217,250";
++		reg = <0 0>;
++	};
++
++	tavil: codec@1,0 {
++		compatible = "slim217,250";
++		reg = <1 0>;
++		slim-ifc-dev = <&tavil_ifd>;
++		#sound-dai-cells = <1>;
++		interrupts-extended = <&tlmm 54 IRQ_TYPE_LEVEL_HIGH>;
++		interrupt-controller;
++		#interrupt-cells = <1>;
++		#address-cells = <0>;
++		reset-gpios = <&tlmm 64 GPIO_ACTIVE_HIGH>;
++		clocks = <&rpmcc RPM_SMD_DIV_CLK1>;
++		clock-names = "extclk";
++		#clock-cells = <0>;
++		clock-frequency = <9600000>;
++		clock-output-names = "mclk";
++		vdd-buck-supply = <&vreg_s4a>;
++		vdd-buck-sido-supply = <&vreg_s4a>;
++		vdd-tx-supply = <&vreg_s4a>;
++		vdd-rx-supply = <&vreg_s4a>;
++		vdd-io-supply = <&vreg_s4a>;
++		qcom,micbias1-microvolt = <1800000>;
++		qcom,micbias2-microvolt = <1800000>;
++		qcom,micbias3-microvolt = <1800000>;
++		qcom,micbias4-microvolt = <1800000>;
++	};
++};
++
++/ {
++	sound {
++		compatible = "google,walleye-sndcard";
++		model = "Walleye";
++		widgets = "Microphone", "Handset Mic";
++		audio-routing =
++			"RX_BIAS", "MCLK",
++			"DMIC1", "MIC BIAS1",
++			"DMIC2", "MIC BIAS3",
++			"DMIC3", "MIC BIAS3",
++			"DMIC1 Pin", "Handset Mic",
++			"DMIC2 Pin", "Handset Mic",
++			"DMIC3 Pin", "Handset Mic";
++
++		mm1-dai-link {
++			link-name = "MultiMedia1";
++
++			cpu {
++				sound-dai = <&q6asm_dais MSM_FRONTEND_DAI_MULTIMEDIA1>;
++			};
++		};
++
++		slimcap-dai-link {
++			link-name = "SLIM Capture 1";
++
++			cpu {
++				sound-dai = <&q6afe_dais SLIMBUS_0_TX>;
++			};
++
++			platform {
++				sound-dai = <&q6routing>;
++			};
++
++			codec {
++				sound-dai = <&tavil 1>;
++			};
++		};
++	};
++};
+diff --git a/arch/arm64/boot/dts/qcom/msm8998-google-walleye.dts b/arch/arm64/boot/dts/qcom/msm8998-google-walleye.dts
+index 90cb112..988406d 100644
+--- a/arch/arm64/boot/dts/qcom/msm8998-google-walleye.dts
++++ b/arch/arm64/boot/dts/qcom/msm8998-google-walleye.dts
+@@ -5,6 +5,7 @@
+ #include "pm8005.dtsi"
+ #include "pm8998.dtsi"
+ #include "pmi8998.dtsi"
++#include "msm8998-google-walleye-audio.dtsi"
+ 
+ /* Walleye MP1 firmware places the modem and peripherals differently. */
+ /delete-node/ &venus_mem;

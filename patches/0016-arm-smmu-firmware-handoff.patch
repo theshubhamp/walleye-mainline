@@ -1,0 +1,121 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Shubham Patil <theshubhamp@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 00:50:05 +0530
+Subject: [PATCH 16/20] iommu/arm-smmu: Populate firmware mappings before switching
+ streams
+
+The Pixel 2 bootloader leaves MDSS scanning out of the splash
+reservation. Redirecting SID 0 to an empty context bank faults until
+the IOMMU core retries the direct mapping after attachment.
+
+Prepare the context under runtime PM without altering stream routing.
+Use a software walk for overlap checks before first attachment. These
+lookups normally encounter empty entries and issuing a hardware
+translation for each one generates spurious PAR faults. Keep hardware
+translation and fault reporting for the attached domain.
+---
+ drivers/iommu/arm/arm-smmu/arm-smmu.c | 50 +++++++++++++++++++++++----
+ drivers/iommu/arm/arm-smmu/arm-smmu.h |  1 +
+ 2 files changed, 45 insertions(+), 6 deletions(-)
+
+diff --git a/drivers/iommu/arm/arm-smmu/arm-smmu.c b/drivers/iommu/arm/arm-smmu/arm-smmu.c
+index 889a096..96337c1 100644
+--- a/drivers/iommu/arm/arm-smmu/arm-smmu.c
++++ b/drivers/iommu/arm/arm-smmu/arm-smmu.c
+@@ -913,17 +913,32 @@ static void arm_smmu_destroy_domain_context(struct arm_smmu_domain *smmu_domain)
+ 	arm_smmu_rpm_put(smmu);
+ }
+ 
++static bool arm_smmu_needs_direct_mapping(struct device *dev)
++{
++	struct iommu_resv_region *region;
++	LIST_HEAD(regions);
++	bool direct = false;
++
++	iommu_get_resv_regions(dev, &regions);
++	list_for_each_entry(region, &regions, list) {
++		if (region->type == IOMMU_RESV_DIRECT ||
++		    region->type == IOMMU_RESV_DIRECT_RELAXABLE) {
++			direct = true;
++			break;
++		}
++	}
++	iommu_put_resv_regions(dev, &regions);
++
++	return direct;
++}
++
+ static struct iommu_domain *arm_smmu_domain_alloc_paging(struct device *dev)
+ {
+ 	struct arm_smmu_domain *smmu_domain;
+ 	struct arm_smmu_master_cfg *cfg = dev_iommu_priv_get(dev);
+ 	struct arm_smmu_device *smmu = cfg->smmu;
++	int ret;
+ 
+-	/*
+-	 * Allocate the domain and initialise some of its data structures.
+-	 * We can't really do anything meaningful until we've added a
+-	 * master.
+-	 */
+ 	smmu_domain = kzalloc_obj(*smmu_domain);
+ 	if (!smmu_domain)
+ 		return NULL;
+@@ -932,7 +947,27 @@ static struct iommu_domain *arm_smmu_domain_alloc_paging(struct device *dev)
+ 	spin_lock_init(&smmu_domain->cb_lock);
+ 	smmu_domain->domain.pgsize_bitmap = smmu->pgsize_bitmap;
+ 
++	/*
++	 * The core maps firmware reservations before attaching the first
++	 * device. Prepare its context without changing stream routing.
++	 * Other domains can still set page table quirks before attachment.
++	 */
++	if (arm_smmu_needs_direct_mapping(dev)) {
++		ret = arm_smmu_rpm_get(smmu);
++		if (ret < 0)
++			goto err_free;
++
++		ret = arm_smmu_init_domain_context(smmu_domain, smmu, dev);
++		arm_smmu_rpm_put(smmu);
++		if (ret)
++			goto err_free;
++	}
++
+ 	return &smmu_domain->domain;
++
++err_free:
++	kfree(smmu_domain);
++	return ERR_PTR(ret);
+ }
+ 
+ static void arm_smmu_domain_free(struct iommu_domain *domain)
+@@ -1205,6 +1240,7 @@ static int arm_smmu_attach_dev(struct iommu_domain *domain, struct device *dev,
+ 	/* Looks ok, so add the device to the domain */
+ 	arm_smmu_master_install_s2crs(cfg, S2CR_TYPE_TRANS,
+ 				      smmu_domain->cfg.cbndx, fwspec);
++	WRITE_ONCE(smmu_domain->attached, true);
+ rpm_put:
+ 	arm_smmu_rpm_put(smmu);
+ 	return ret;
+@@ -1390,7 +1426,9 @@ static phys_addr_t arm_smmu_iova_to_phys(struct iommu_domain *domain,
+ 	if (!ops)
+ 		return 0;
+ 
+-	if (smmu_domain->smmu->features & ARM_SMMU_FEAT_TRANS_OPS &&
++	/* Pre-attach overlap checks query holes in the new page tables. */
++	if (READ_ONCE(smmu_domain->attached) &&
++	    smmu_domain->smmu->features & ARM_SMMU_FEAT_TRANS_OPS &&
+ 			smmu_domain->stage == ARM_SMMU_DOMAIN_S1)
+ 		return arm_smmu_iova_to_phys_hard(domain, iova);
+ 
+diff --git a/drivers/iommu/arm/arm-smmu/arm-smmu.h b/drivers/iommu/arm/arm-smmu/arm-smmu.h
+index 26d2e33..a806982 100644
+--- a/drivers/iommu/arm/arm-smmu/arm-smmu.h
++++ b/drivers/iommu/arm/arm-smmu/arm-smmu.h
+@@ -382,6 +382,7 @@ struct arm_smmu_domain {
+ 	const struct iommu_flush_ops	*flush_ops;
+ 	struct arm_smmu_cfg		cfg;
+ 	enum arm_smmu_domain_stage	stage;
++	bool				attached;
+ 	struct mutex			init_mutex; /* Protects smmu pointer */
+ 	spinlock_t			cb_lock; /* Serialises ATS1* ops and TLB syncs */
+ 	struct iommu_domain		domain;

@@ -1,0 +1,206 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Shubham Patil <theshubhamp@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 12:39:16 +0530
+Subject: [PATCH 19/20] firmware: qcom: scm: Resume the MSM8998 GPU SMMU for memory
+ assignment
+
+On a Pixel 2, booting the modem after the Adreno SMMU has runtime
+suspended can reset the SoC during MP_ASSIGN. This happens before
+the modem processor starts. Voting for GPU CX alone or enabling
+the two graphics memory bus branches does not prevent the reset.
+
+Let the MSM8998 Adreno SMMU register as a power dependency for
+memory assignment. SCM must already be available when the SMMU
+probes, so resolve the dependency from the SMMU side. Take a
+runtime PM reference for the duration of the secure call and
+propagate resume failures before entering firmware. Use the
+existing SMMU autosuspend policy between transfers.
+---
+ drivers/firmware/qcom/qcom_scm.c           | 45 ++++++++++++++++++++++
+ drivers/iommu/arm/arm-smmu/arm-smmu-qcom.c | 27 +++++++++++++
+ drivers/iommu/arm/arm-smmu/arm-smmu.c      |  3 ++
+ drivers/iommu/arm/arm-smmu/arm-smmu.h      |  1 +
+ include/linux/firmware/qcom/qcom_scm.h     |  2 +
+ 5 files changed, 78 insertions(+)
+
+diff --git a/drivers/firmware/qcom/qcom_scm.c b/drivers/firmware/qcom/qcom_scm.c
+index db23e88..17c2786 100644
+--- a/drivers/firmware/qcom/qcom_scm.c
++++ b/drivers/firmware/qcom/qcom_scm.c
+@@ -27,6 +27,7 @@
+ #include <linux/of_platform.h>
+ #include <linux/of_reserved_mem.h>
+ #include <linux/platform_device.h>
++#include <linux/pm_runtime.h>
+ #include <linux/reset-controller.h>
+ #include <linux/remoteproc.h>
+ #include <linux/sizes.h>
+@@ -58,6 +59,10 @@ struct qcom_scm {
+ 	struct mutex scm_bw_lock;
+ 	int scm_vote_count;
+ 
++	/* Serialize MP_ASSIGN with changes to its runtime PM dependency. */
++	struct mutex assign_lock;
++	struct device *assign_smmu;
++
+ 	u64 dload_mode_addr;
+ 	void __iomem *minidump_sram;
+ 
+@@ -1313,10 +1318,36 @@ int qcom_scm_mem_protect_video_var(u32 cp_start, u32 cp_size,
+ }
+ EXPORT_SYMBOL_GPL(qcom_scm_mem_protect_video_var);
+ 
++/**
++ * qcom_scm_register_assign_smmu() - Register a power dependency of MP_ASSIGN
++ * @dev: SMMU required by secure firmware while changing memory ownership
++ *
++ * Return: Zero on success or a negative error code.
++ */
++int qcom_scm_register_assign_smmu(struct device *dev)
++{
++	guard(mutex)(&__scm->assign_lock);
++	if (__scm->assign_smmu)
++		return -EBUSY;
++
++	__scm->assign_smmu = dev;
++	return 0;
++}
++EXPORT_SYMBOL_GPL(qcom_scm_register_assign_smmu);
++
++void qcom_scm_unregister_assign_smmu(struct device *dev)
++{
++	guard(mutex)(&__scm->assign_lock);
++	if (__scm->assign_smmu == dev)
++		__scm->assign_smmu = NULL;
++}
++EXPORT_SYMBOL_GPL(qcom_scm_unregister_assign_smmu);
++
+ static int __qcom_scm_assign_mem(struct device *dev, phys_addr_t mem_region,
+ 				 size_t mem_sz, phys_addr_t src, size_t src_sz,
+ 				 phys_addr_t dest, size_t dest_sz)
+ {
++	struct device *smmu;
+ 	int ret;
+ 	struct qcom_scm_desc desc = {
+ 		.svc = QCOM_SCM_SVC_MP,
+@@ -1335,8 +1366,21 @@ static int __qcom_scm_assign_mem(struct device *dev, phys_addr_t mem_region,
+ 	};
+ 	struct qcom_scm_res res;
+ 
++	guard(mutex)(&__scm->assign_lock);
++	smmu = __scm->assign_smmu;
++
++	if (smmu) {
++		/* Probe holds the clocks until runtime PM is enabled. */
++		ret = pm_runtime_get_active(smmu, RPM_TRANSPARENT);
++		if (ret < 0)
++			return ret;
++	}
++
+ 	ret = qcom_scm_call(dev, &desc, &res);
+ 
++	if (smmu)
++		pm_runtime_put_autosuspend(smmu);
++
+ 	return ret ? : res.result[0];
+ }
+ 
+@@ -2824,6 +2868,7 @@ static int qcom_scm_probe(struct platform_device *pdev)
+ 				     "Failed to map minidump SRAM\n");
+ 
+ 	mutex_init(&scm->scm_bw_lock);
++	mutex_init(&scm->assign_lock);
+ 
+ 	scm->path = devm_of_icc_get(&pdev->dev, NULL);
+ 	if (IS_ERR(scm->path))
+diff --git a/drivers/iommu/arm/arm-smmu/arm-smmu-qcom.c b/drivers/iommu/arm/arm-smmu/arm-smmu-qcom.c
+index 795e8ec..3f7f005 100644
+--- a/drivers/iommu/arm/arm-smmu/arm-smmu-qcom.c
++++ b/drivers/iommu/arm/arm-smmu/arm-smmu-qcom.c
+@@ -533,6 +533,18 @@ static int qcom_smmu_cfg_probe(struct arm_smmu_device *smmu)
+ 	return 0;
+ }
+ 
++static void qcom_adreno_unregister_smmu(void *data)
++{
++	qcom_scm_unregister_assign_smmu(data);
++}
++
++static void qcom_adreno_smmuv2_shutdown(struct arm_smmu_device *smmu)
++{
++	/* Drain secure calls before disabling the SMMU clocks. */
++	if (of_device_is_compatible(smmu->dev->of_node, "qcom,msm8998-smmu-v2"))
++		devm_release_action(smmu->dev, qcom_adreno_unregister_smmu, smmu->dev);
++}
++
+ static int qcom_adreno_smmuv2_cfg_probe(struct arm_smmu_device *smmu)
+ {
+ 	/* Support for 16K pages is advertised on some SoCs, but it doesn't seem to work */
+@@ -543,6 +555,20 @@ static int qcom_adreno_smmuv2_cfg_probe(struct arm_smmu_device *smmu)
+ 	    smmu->num_context_banks == 5)
+ 		smmu->num_context_banks = 2;
+ 
++	/*
++	 * On MSM8998 the hypervisor accesses the GPU SMMU during memory
++	 * assignment even when the GPU itself is idle.
++	 */
++	if (of_device_is_compatible(smmu->dev->of_node, "qcom,msm8998-smmu-v2")) {
++		int ret = qcom_scm_register_assign_smmu(smmu->dev);
++
++		if (ret)
++			return ret;
++
++		return devm_add_action_or_reset(smmu->dev, qcom_adreno_unregister_smmu,
++						smmu->dev);
++	}
++
+ 	return 0;
+ }
+ 
+@@ -645,6 +671,7 @@ static const struct arm_smmu_impl sdm845_smmu_500_impl = {
+ static const struct arm_smmu_impl qcom_adreno_smmu_v2_impl = {
+ 	.init_context = qcom_adreno_smmu_init_context,
+ 	.cfg_probe = qcom_adreno_smmuv2_cfg_probe,
++	.shutdown = qcom_adreno_smmuv2_shutdown,
+ 	.def_domain_type = qcom_smmu_def_domain_type,
+ 	.alloc_context_bank = qcom_adreno_smmu_alloc_context_bank,
+ 	.write_sctlr = qcom_adreno_smmu_write_sctlr,
+diff --git a/drivers/iommu/arm/arm-smmu/arm-smmu.c b/drivers/iommu/arm/arm-smmu/arm-smmu.c
+index 96337c1..854af16 100644
+--- a/drivers/iommu/arm/arm-smmu/arm-smmu.c
++++ b/drivers/iommu/arm/arm-smmu/arm-smmu.c
+@@ -2296,6 +2296,9 @@ static void arm_smmu_device_shutdown(struct platform_device *pdev)
+ {
+ 	struct arm_smmu_device *smmu = platform_get_drvdata(pdev);
+ 
++	if (smmu->impl && smmu->impl->shutdown)
++		smmu->impl->shutdown(smmu);
++
+ 	if (!bitmap_empty(smmu->context_map, ARM_SMMU_MAX_CBS))
+ 		dev_notice(&pdev->dev, "disabling translation\n");
+ 
+diff --git a/drivers/iommu/arm/arm-smmu/arm-smmu.h b/drivers/iommu/arm/arm-smmu/arm-smmu.h
+index a806982..334a16d 100644
+--- a/drivers/iommu/arm/arm-smmu/arm-smmu.h
++++ b/drivers/iommu/arm/arm-smmu/arm-smmu.h
+@@ -441,6 +441,7 @@ struct arm_smmu_impl {
+ 	void (*write_reg64)(struct arm_smmu_device *smmu, int page, int offset,
+ 			    u64 val);
+ 	int (*cfg_probe)(struct arm_smmu_device *smmu);
++	void (*shutdown)(struct arm_smmu_device *smmu);
+ 	int (*reset)(struct arm_smmu_device *smmu);
+ 	int (*init_context)(struct arm_smmu_domain *smmu_domain,
+ 			struct io_pgtable_cfg *cfg, struct device *dev);
+diff --git a/include/linux/firmware/qcom/qcom_scm.h b/include/linux/firmware/qcom/qcom_scm.h
+index 5747bd1..f8f86fa 100644
+--- a/include/linux/firmware/qcom/qcom_scm.h
++++ b/include/linux/firmware/qcom/qcom_scm.h
+@@ -106,6 +106,8 @@ int qcom_scm_iommu_secure_ptbl_init(u64 addr, u32 size, u32 spare);
+ int qcom_scm_iommu_set_cp_pool_size(u32 spare, u32 size);
+ int qcom_scm_mem_protect_video_var(u32 cp_start, u32 cp_size,
+ 				   u32 cp_nonpixel_start, u32 cp_nonpixel_size);
++int qcom_scm_register_assign_smmu(struct device *dev);
++void qcom_scm_unregister_assign_smmu(struct device *dev);
+ int qcom_scm_assign_mem(phys_addr_t mem_addr, size_t mem_sz, u64 *src,
+ 			const struct qcom_scm_vmperm *newvm,
+ 			unsigned int dest_cnt);

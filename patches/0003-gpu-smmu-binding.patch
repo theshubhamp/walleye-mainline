@@ -1,0 +1,47 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Shubham Patil <theshubhamp@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 23:07:30 +0530
+Subject: [PATCH 03/20] dt-bindings: iommu: arm,smmu: Describe the MSM8998 GPU
+ SMMU clocks
+
+The graphics SMMU needs the memory source gate as well as the bus
+clocks. Describe the clock order used by the MSM8998 Adreno instance.
+---
+ .../devicetree/bindings/iommu/arm,smmu.yaml     | 17 +++++++++++++++++
+ 1 file changed, 17 insertions(+)
+
+diff --git a/Documentation/devicetree/bindings/iommu/arm,smmu.yaml b/Documentation/devicetree/bindings/iommu/arm,smmu.yaml
+index ffa33b7..240a96c 100644
+--- a/Documentation/devicetree/bindings/iommu/arm,smmu.yaml
++++ b/Documentation/devicetree/bindings/iommu/arm,smmu.yaml
+@@ -139,6 +139,7 @@ properties:
+         items:
+           - enum:
+               - qcom,msm8996-smmu-v2
++              - qcom,msm8998-smmu-v2
+               - qcom,sc7180-smmu-v2
+               - qcom,sdm630-smmu-v2
+               - qcom,sdm670-smmu-v2
+@@ -324,6 +325,22 @@ allOf:
+                     through the TCU's programming interface.
+                 - description: bus clock required for memory access
+                 - description: bus clock required for GPU memory access
++        - properties:
++            compatible:
++              contains:
++                const: qcom,msm8998-smmu-v2
++            clock-names:
++              items:
++                - const: iface
++                - const: mem
++                - const: mem_src
++                - const: mem_iface
++            clocks:
++              items:
++                - description: Configuration bus interface
++                - description: Memory controller graphics interface
++                - description: GPU memory bus source
++                - description: GPU memory bus interface
+         - properties:
+             clock-names:
+               items:

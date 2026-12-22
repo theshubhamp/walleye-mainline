@@ -1,0 +1,62 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Shubham Patil <theshubhamp@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 23:07:30 +0530
+Subject: [PATCH 06/20] Input: synaptics-rmi4 - hold I2C controllers in reset through
+ power-up
+
+A Walleye S3708AR can NACK the first page select when reset is
+released before the supplies are stable. Assert the optional reset
+line before enabling the rails, then observe the startup delay and
+reset pulse before discovery. Leave devices without a GPIO unchanged.
+---
+ drivers/input/rmi4/rmi_i2c.c | 16 ++++++++++++++++
+ 1 file changed, 16 insertions(+)
+
+diff --git a/drivers/input/rmi4/rmi_i2c.c b/drivers/input/rmi4/rmi_i2c.c
+index e11d0ac..89b2976 100644
+--- a/drivers/input/rmi4/rmi_i2c.c
++++ b/drivers/input/rmi4/rmi_i2c.c
+@@ -4,6 +4,7 @@
+  * Copyright (c) 2011 Unixphere
+  */
+ 
++#include <linux/gpio/consumer.h>
+ #include <linux/i2c.h>
+ #include <linux/rmi.h>
+ #include <linux/of.h>
+@@ -200,6 +201,7 @@ static void rmi_i2c_unregister_transport(void *data)
+ 
+ static int rmi_i2c_probe(struct i2c_client *client)
+ {
++	struct gpio_desc *reset;
+ 	struct rmi_device_platform_data *pdata;
+ 	struct rmi_device_platform_data *client_pdata =
+ 					dev_get_platdata(&client->dev);
+@@ -235,6 +237,11 @@ static int rmi_i2c_probe(struct i2c_client *client)
+ 	if (error < 0)
+ 		return error;
+ 
++	reset = devm_gpiod_get_optional(&client->dev, "reset", GPIOD_OUT_HIGH);
++	if (IS_ERR(reset))
++		return dev_err_probe(&client->dev, PTR_ERR(reset),
++				     "failed to acquire reset GPIO\n");
++
+ 	error = regulator_bulk_enable(ARRAY_SIZE(rmi_i2c->supplies),
+ 				       rmi_i2c->supplies);
+ 	if (error < 0)
+@@ -251,6 +258,15 @@ static int rmi_i2c_probe(struct i2c_client *client)
+ 
+ 	msleep(rmi_i2c->startup_delay);
+ 
++	if (reset) {
++		u32 delay = 100;
++
++		device_property_read_u32(&client->dev, "syna,reset-delay-ms", &delay);
++		usleep_range(1000, 2000);
++		gpiod_set_value_cansleep(reset, 0);
++		msleep(delay);
++	}
++
+ 	rmi_i2c->client = client;
+ 	mutex_init(&rmi_i2c->page_mutex);
+ 

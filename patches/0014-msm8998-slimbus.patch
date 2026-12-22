@@ -1,0 +1,52 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Shubham Patil <theshubhamp@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 17:47:37 +0530
+Subject: [PATCH 14/20] arm64: dts: qcom: msm8998: Describe the SLIMbus NGD and BAM
+ controllers
+
+Keep both blocks disabled until a board supplies its codec and enables
+the audio DSP. The controller resources are common to MSM8998.
+---
+ arch/arm64/boot/dts/qcom/msm8998.dtsi | 29 +++++++++++++++++++++++++++
+ 1 file changed, 29 insertions(+)
+
+diff --git a/arch/arm64/boot/dts/qcom/msm8998.dtsi b/arch/arm64/boot/dts/qcom/msm8998.dtsi
+index 5038d00..b8099e3 100644
+--- a/arch/arm64/boot/dts/qcom/msm8998.dtsi
++++ b/arch/arm64/boot/dts/qcom/msm8998.dtsi
+@@ -3257,6 +3257,35 @@
+ 			power-domains = <&mmcc BIMC_SMMU_GDSC>;
+ 		};
+ 
++		slimbam: dma-controller@17184000 {
++			compatible = "qcom,bam-v1.7.0";
++			reg = <0x17184000 0x32000>;
++			interrupts = <GIC_SPI 164 IRQ_TYPE_LEVEL_HIGH>;
++			qcom,controlled-remotely;
++			qcom,ee = <1>;
++			qcom,num-ees = <2>;
++			num-channels = <31>;
++			#dma-cells = <1>;
++			status = "disabled";
++		};
++
++		slim_ngd: slim-ngd@171c0000 {
++			compatible = "qcom,slim-ngd-v1.5.0";
++			reg = <0x171c0000 0x2c000>;
++			interrupts = <GIC_SPI 163 IRQ_TYPE_LEVEL_HIGH>;
++			dmas = <&slimbam 3>, <&slimbam 4>;
++			dma-names = "rx", "tx";
++			status = "disabled";
++			#address-cells = <1>;
++			#size-cells = <0>;
++
++			slim_bus: slim@1 {
++				reg = <1>;
++				#address-cells = <2>;
++				#size-cells = <0>;
++			};
++		};
++
+ 		remoteproc_adsp: remoteproc@17300000 {
+ 			compatible = "qcom,msm8998-adsp-pas";
+ 			reg = <0x17300000 0x4040>;

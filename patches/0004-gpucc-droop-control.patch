@@ -1,0 +1,35 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Shubham Patil <theshubhamp@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 23:07:30 +0530
+Subject: [PATCH 04/20] clk: qcom: gpucc-msm8998: Use the droop detector
+ control register
+
+The existing write targets the GFX3D clock branch enable bit. Use the
+droop detector control register at offset 0x430 to avoid enabling the
+branch outside the clock framework.
+---
+ drivers/clk/qcom/gpucc-msm8998.c | 4 +++-
+ 1 file changed, 3 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/clk/qcom/gpucc-msm8998.c b/drivers/clk/qcom/gpucc-msm8998.c
+index 066793e..c5bf29d 100644
+--- a/drivers/clk/qcom/gpucc-msm8998.c
++++ b/drivers/clk/qcom/gpucc-msm8998.c
+@@ -22,6 +22,8 @@
+ #include "reset.h"
+ #include "gdsc.h"
+ 
++#define GPUCC_GPU_DD_WRAP_CTRL 0x430
++
+ enum {
+ 	P_XO,
+ 	P_GPLL0,
+@@ -330,7 +332,7 @@ static int gpucc_msm8998_probe(struct platform_device *pdev)
+ 	/* force periph logic on to avoid perf counter corruption */
+ 	regmap_write_bits(regmap, gfx3d_clk.clkr.enable_reg, BIT(13), BIT(13));
+ 	/* tweak droop detector (GPUCC_GPU_DD_WRAP_CTRL) to reduce leakage */
+-	regmap_write_bits(regmap, gfx3d_clk.clkr.enable_reg, BIT(0), BIT(0));
++	regmap_write_bits(regmap, GPUCC_GPU_DD_WRAP_CTRL, BIT(0), BIT(0));
+ 
+ 	return qcom_cc_really_probe(&pdev->dev, &gpucc_msm8998_desc, regmap);
+ }
